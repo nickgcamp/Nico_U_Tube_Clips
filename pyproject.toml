@@ -1,0 +1,9 @@
+[project]
+name = "nico-u-tube-clips"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.12.5"
+dependencies = [
+    "ffmpeg-python>=0.2.0",
+    "yt-dlp>=2026.2.21",
+]
