@@ -1,271 +1,387 @@
 """
-nico_u_tube_clips — Download and clip YouTube videos from the terminal.
+nico_u_tube_clips — Download and clip YouTube videos via a GUI.
 
 Run with: uv run python -m nico_u_tube_clips
-
-Architecture overview:
-  - yt-dlp  = the delivery truck. Fetches the raw video file from YouTube.
-  - ffmpeg  = the scissors. Cuts it to exactly the clip you want.
-  - ffmpeg-python = Python wrapper that lets us call ffmpeg from code.
 """
 
 import os
+import subprocess
 import sys
 import tempfile
+import threading
+import tkinter.filedialog
 from datetime import datetime
 from pathlib import Path
 
+import customtkinter as ctk
 import ffmpeg
 import yt_dlp
 
+# ── Palette ───────────────────────────────────────────────────────────────────
 
-# ── Time Helpers ──────────────────────────────────────────────────────────────
+BG            = "#0F0F1A"
+INPUT_BG      = "#1A1B2E"
+INPUT_BORDER  = "#2D2E48"
+PRIMARY       = "#E8A020"
+PRIMARY_HOVER = "#F5B535"
+TEXT          = "#F0EBE0"
+MUTED         = "#7A798A"
+ERROR_CLR     = "#FF6B6B"
+SUCCESS_CLR   = "#68CC88"
 
-def parse_time(time_str: str) -> str:
-    """
-    Convert a period-separated time entry to HH:MM:SS format for ffmpeg.
 
-    The user types periods instead of colons because colons are awkward to type
-    quickly. Internally we convert to the standard format ffmpeg expects.
-
-    Examples:
-        "1.23.45"  →  "01:23:45"   (1 hour, 23 minutes, 45 seconds)
-        "5.30"     →  "00:05:30"   (5 minutes, 30 seconds)
-        "45"       →  "00:00:45"   (45 seconds)
-    """
-    parts = time_str.strip().split(".")
-
-    # Unpack depending on how many components were given
-    if len(parts) == 3:
-        h, m, s = parts
-    elif len(parts) == 2:
-        h, m, s = "0", parts[0], parts[1]
-    elif len(parts) == 1:
-        h, m, s = "0", "0", parts[0]
-    else:
-        raise ValueError(f"Cannot parse '{time_str}'. Use H.MM.SS, MM.SS, or SS.")
-
-    try:
-        h_int, m_int, s_int = int(h), int(m), int(s)
-    except ValueError:
-        raise ValueError(f"Each time component must be a whole number. Got: '{time_str}'")
-
-    if not (0 <= m_int < 60 and 0 <= s_int < 60):
-        raise ValueError(f"Minutes and seconds must be 0–59. Got {m_int}m {s_int}s.")
-
-    return f"{h_int:02d}:{m_int:02d}:{s_int:02d}"
-
+# ── Core helpers ──────────────────────────────────────────────────────────────
 
 def hms_to_seconds(hms: str) -> int:
-    """
-    Convert HH:MM:SS to a plain integer number of seconds.
-    Used to calculate clip duration and to validate that end > start.
-    """
     h, m, s = hms.split(":")
     return int(h) * 3600 + int(m) * 60 + int(s)
 
 
-# ── Preflight Check ───────────────────────────────────────────────────────────
-
 def check_ffmpeg_installed():
-    """
-    Confirm the ffmpeg binary exists on the system PATH before doing any work.
-
-    ffmpeg-python (the pip package) is just a Python wrapper — it calls out to
-    the actual ffmpeg binary that lives on your Mac. The binary must be installed
-    separately via: brew install ffmpeg
-    """
     import shutil
     if shutil.which("ffmpeg") is None:
-        print("\n❌  ffmpeg is not installed or not on your PATH.")
-        print("    Fix it with: brew install ffmpeg\n")
-        sys.exit(1)
+        sys.exit("ffmpeg not found — install it with: brew install ffmpeg")
 
 
-# ── Download ──────────────────────────────────────────────────────────────────
-
-def download_video(url: str, output_template: str) -> str:
-    """
-    Use yt-dlp to download the best available video+audio from YouTube.
-
-    yt-dlp is the delivery truck: it handles all the authentication, format
-    selection, and network work so ffmpeg receives a clean local file to edit.
-
-    Args:
-        url:             The full YouTube URL.
-        output_template: Base file path without extension (yt-dlp adds it).
-
-    Returns:
-        The full path to the downloaded file on disk.
-    """
+def download_video(url: str, output_template: str, progress_hooks=None) -> str:
     ydl_opts = {
-        # Best quality MP4 video + M4A audio; fall back to any best format.
-        # Using mp4+m4a gives us the cleanest input for ffmpeg's H.264 encode.
         "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
-
-        # %(ext)s lets yt-dlp append the correct extension automatically
         "outtmpl": output_template + ".%(ext)s",
-
-        # If the video and audio arrive as separate streams, merge into MP4
         "merge_output_format": "mp4",
-
-        # Skip writing subtitles or thumbnails — we only need the video
         "writesubtitles": False,
         "writeautomaticsub": False,
     }
+    if progress_hooks:
+        ydl_opts["progress_hooks"] = progress_hooks
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
         ext = info.get("ext", "mp4")
 
-    # Determine the final filename — merged output is always .mp4
     candidate = f"{output_template}.{ext}"
     if not os.path.exists(candidate):
         candidate = f"{output_template}.mp4"
-
     if not os.path.exists(candidate):
-        raise FileNotFoundError(
-            f"Downloaded file not found. Expected: '{candidate}'"
-        )
-
+        raise FileNotFoundError(f"Downloaded file not found. Expected: '{candidate}'")
     return candidate
 
 
-# ── Trim ──────────────────────────────────────────────────────────────────────
-
 def trim_clip(input_path: str, output_path: str, start: str, end: str):
-    """
-    Use ffmpeg to cut the clip from start to end and encode for iPhone compatibility.
-
-    ffmpeg is the scissors: it seeks to your start point, reads exactly as many
-    seconds as you need, and writes a new file. Nothing outside the clip is kept.
-
-    Encoding choices:
-        libx264  = H.264 video codec — plays on every iPhone, Android, browser
-        aac      = AAC audio codec   — same universal compatibility
-        faststart = moves MP4 metadata to the front so it streams/MMS cleanly
-
-    Args:
-        input_path:  Path to the downloaded source video.
-        output_path: Where to write the finished clip.
-        start:       Start timestamp in HH:MM:SS format.
-        end:         End timestamp in HH:MM:SS format.
-    """
     duration = hms_to_seconds(end) - hms_to_seconds(start)
 
     (
         ffmpeg
-        # Placing ss BEFORE .input() is "input seeking" — ffmpeg skips to the
-        # timestamp before decoding, which is much faster than output seeking.
         .input(input_path, ss=start)
         .output(
             output_path,
-            t=duration,            # Capture exactly this many seconds
-            vcodec="libx264",      # Re-encode to H.264
-            acodec="aac",          # Re-encode audio to AAC
-            video_bitrate="4000k", # High quality; adjust down if files are too large
+            t=duration,
+            vcodec="libx264",
+            acodec="aac",
+            video_bitrate="4000k",
             audio_bitrate="192k",
-            movflags="faststart",  # Put metadata at file start — better for sharing
+            movflags="faststart",
         )
-        .overwrite_output()        # Overwrite if the output file already exists
+        .overwrite_output()
         .run()
     )
+
+    if os.path.getsize(output_path) == 0:
+        os.remove(output_path)
+        raise RuntimeError(
+            f"ffmpeg produced an empty file — "
+            f"start ({start}) or end ({end}) may be past the video's actual duration."
+        )
+
+
+# ── GUI ───────────────────────────────────────────────────────────────────────
+
+class ClipperApp:
+    def __init__(self, root: ctk.CTk):
+        self.root = root
+        self._save_path = ""
+        self._build_ui()
+
+    # ── Layout ────────────────────────────────────────────────────────────────
+
+    def _build_ui(self):
+        self.root.configure(fg_color=BG)
+
+        frame = ctk.CTkFrame(self.root, fg_color=BG, corner_radius=0)
+        frame.pack(fill="both", expand=True)
+
+        PX = 28  # horizontal padding constant
+
+        # Title
+        ctk.CTkLabel(
+            frame, text="clip.",
+            font=ctk.CTkFont(size=22, weight="bold"),
+            text_color=PRIMARY, anchor="w",
+        ).pack(fill="x", padx=PX, pady=(24, 20))
+
+        # URL
+        self.url_entry = ctk.CTkEntry(
+            frame,
+            placeholder_text="youtube url",
+            placeholder_text_color=MUTED,
+            fg_color=INPUT_BG, border_color=INPUT_BORDER, border_width=1,
+            text_color=TEXT, height=44, corner_radius=8,
+            font=ctk.CTkFont(size=13),
+        )
+        self.url_entry.pack(fill="x", padx=PX, pady=(0, 16))
+
+        # Start / end time rows
+        self._time_row(frame, "start", PX)
+        self._time_row(frame, "end",   PX)
+
+        # Save As
+        save_row = ctk.CTkFrame(frame, fg_color=BG)
+        save_row.pack(fill="x", padx=PX, pady=(0, 8))
+
+        ctk.CTkButton(
+            save_row, text="save as...", command=self._on_save_as,
+            fg_color=INPUT_BG, hover_color="#22243A",
+            text_color=MUTED, border_color=INPUT_BORDER, border_width=1,
+            height=34, corner_radius=8, font=ctk.CTkFont(size=12), width=110,
+        ).pack(side="left")
+
+        self.path_label = ctk.CTkLabel(
+            save_row, text="no file selected",
+            text_color=MUTED, font=ctk.CTkFont(size=11), anchor="w",
+        )
+        self.path_label.pack(side="left", padx=(10, 0))
+
+        # Download button
+        self.download_btn = ctk.CTkButton(
+            frame, text="download clip", command=self._on_download,
+            fg_color=PRIMARY, hover_color=PRIMARY_HOVER,
+            text_color=BG, height=48, corner_radius=10,
+            font=ctk.CTkFont(size=14, weight="bold"),
+        )
+        self.download_btn.pack(fill="x", padx=PX, pady=(10, 14))
+
+        # Progress bar — not packed until work starts; inserted before status_label
+        self.progress_bar = ctk.CTkProgressBar(
+            frame,
+            fg_color=INPUT_BG, progress_color=PRIMARY,
+            corner_radius=4, height=6,
+        )
+        self.progress_bar.set(0)
+
+        # Status
+        self.status_label = ctk.CTkLabel(
+            frame, text="",
+            text_color=MUTED, font=ctk.CTkFont(size=12), anchor="w",
+        )
+        self.status_label.pack(fill="x", padx=PX, pady=(0, 2))
+
+        # Error
+        self.error_label = ctk.CTkLabel(
+            frame, text="",
+            text_color=ERROR_CLR, font=ctk.CTkFont(size=12),
+            anchor="w", wraplength=364,
+        )
+        self.error_label.pack(fill="x", padx=PX, pady=(0, 20))
+
+    def _time_row(self, parent, which: str, px: int):
+        row = ctk.CTkFrame(parent, fg_color=BG)
+        row.pack(fill="x", padx=px, pady=(0, 14))
+
+        ctk.CTkLabel(
+            row,
+            text="start  " if which == "start" else "end    ",
+            text_color=MUTED, font=ctk.CTkFont(size=12), width=42,
+        ).pack(side="left")
+
+        def field(ph):
+            e = ctk.CTkEntry(
+                row,
+                placeholder_text=ph, placeholder_text_color=MUTED,
+                fg_color=INPUT_BG, border_color=INPUT_BORDER, border_width=1,
+                text_color=TEXT, height=40, width=56,
+                corner_radius=8, font=ctk.CTkFont(size=13), justify="center",
+            )
+            e.pack(side="left")
+            return e
+
+        def colon():
+            ctk.CTkLabel(
+                row, text=":", text_color=MUTED,
+                font=ctk.CTkFont(size=16), width=16,
+            ).pack(side="left")
+
+        h = field("h")
+        colon()
+        m = field("mm")
+        colon()
+        s = field("ss")
+
+        setattr(self, f"{which}_h", h)
+        setattr(self, f"{which}_m", m)
+        setattr(self, f"{which}_s", s)
+
+    # ── Save As ───────────────────────────────────────────────────────────────
+
+    def _on_save_as(self):
+        output_dir = Path.cwd() / "Output"
+        output_dir.mkdir(exist_ok=True)
+        date_str = datetime.now().strftime("%m-%d")
+
+        path = tkinter.filedialog.asksaveasfilename(
+            initialdir=str(output_dir),
+            initialfile=f"clip_{date_str}.mp4",
+            defaultextension=".mp4",
+            filetypes=[("MP4 video", "*.mp4"), ("All files", "*.*")],
+            title="Save clip as...",
+        )
+        if path:
+            self._save_path = path
+            display = path if len(path) <= 45 else "..." + path[-42:]
+            self.path_label.configure(text=display, text_color=TEXT)
+
+    # ── Validate ──────────────────────────────────────────────────────────────
+
+    def _validate_inputs(self):
+        url = self.url_entry.get().strip()
+        if not url:
+            raise ValueError("paste a youtube url first.")
+        if "youtube.com" not in url and "youtu.be" not in url:
+            raise ValueError("that doesn't look like a youtube url.")
+
+        def read_hms(which):
+            h_raw = getattr(self, f"{which}_h").get().strip() or "0"
+            m_raw = getattr(self, f"{which}_m").get().strip() or "0"
+            s_raw = getattr(self, f"{which}_s").get().strip() or "0"
+            try:
+                h, m, s = int(h_raw), int(m_raw), int(s_raw)
+            except ValueError:
+                raise ValueError(f"{which} time fields must be whole numbers.")
+            if not (0 <= m <= 59 and 0 <= s <= 59):
+                raise ValueError(f"{which} time: minutes and seconds must be 0–59.")
+            return f"{h:02d}:{m:02d}:{s:02d}"
+
+        start_hms = read_hms("start")
+        end_hms   = read_hms("end")
+
+        if hms_to_seconds(end_hms) <= hms_to_seconds(start_hms):
+            raise ValueError("end time must be after start time.")
+        if not self._save_path:
+            raise ValueError("choose an output file with 'save as...' first.")
+
+        return url, start_hms, end_hms, self._save_path
+
+    # ── Download ──────────────────────────────────────────────────────────────
+
+    def _on_download(self):
+        self._set_error("")
+        self._set_status("")
+
+        try:
+            url, start_hms, end_hms, save_path = self._validate_inputs()
+        except ValueError as e:
+            self._set_error(str(e))
+            return
+
+        self.download_btn.configure(state="disabled")
+        self.progress_bar.configure(mode="determinate")
+        self.progress_bar.set(0)
+        self.progress_bar.pack(fill="x", padx=28, pady=(0, 8), before=self.status_label)
+
+        threading.Thread(
+            target=self._worker,
+            args=(url, start_hms, end_hms, save_path),
+            daemon=True,
+        ).start()
+
+    # ── Worker (background thread) ────────────────────────────────────────────
+
+    def _worker(self, url, start_hms, end_hms, save_path):
+        self.root.after(0, lambda: self._set_status("downloading..."))
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp_base = os.path.join(tmpdir, "source_video")
+
+                downloaded_file = download_video(
+                    url, tmp_base, progress_hooks=[self._on_progress]
+                )
+
+                self.root.after(0, lambda: self._set_status("trimming clip..."))
+                self.root.after(0, self._switch_indeterminate)
+
+                trim_clip(downloaded_file, save_path, start_hms, end_hms)
+
+        except yt_dlp.utils.DownloadError as e:
+            msg = f"download failed: {str(e)[:200]}"
+            self.root.after(0, lambda m=msg: self._finish_error(m))
+            return
+        except RuntimeError as e:
+            self.root.after(0, lambda m=str(e): self._finish_error(m))
+            return
+        except ffmpeg.Error as e:
+            stderr = e.stderr.decode(errors="replace") if e.stderr else str(e)
+            self.root.after(0, lambda m=f"ffmpeg error: {stderr[:300]}": self._finish_error(m))
+            return
+        except Exception as e:
+            self.root.after(0, lambda m=f"unexpected error: {e}": self._finish_error(m))
+            return
+
+        folder = str(Path(save_path).parent)
+        self.root.after(0, lambda: self._on_success(folder))
+
+    # ── Progress hook (fires on download thread → schedules to main) ──────────
+
+    def _on_progress(self, d):
+        if d.get("status") == "downloading":
+            total      = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            downloaded = d.get("downloaded_bytes", 0)
+            if total > 0:
+                pct = downloaded / total
+                self.root.after(0, lambda p=pct: self.progress_bar.set(p))
+        elif d.get("status") == "finished":
+            self.root.after(0, lambda: self.progress_bar.set(1.0))
+
+    # ── UI state helpers (all called on main thread) ──────────────────────────
+
+    def _switch_indeterminate(self):
+        self.progress_bar.configure(mode="indeterminate")
+        self.progress_bar.start()
+
+    def _stop_progress(self):
+        self.progress_bar.stop()
+        self.progress_bar.configure(mode="determinate")
+
+    def _set_status(self, msg):
+        self.status_label.configure(text=msg, text_color=MUTED)
+
+    def _set_error(self, msg):
+        self.error_label.configure(text=msg)
+
+    def _on_success(self, folder):
+        self._stop_progress()
+        self.progress_bar.set(1.0)
+        self.status_label.configure(text="done — clip saved.", text_color=SUCCESS_CLR)
+        self.download_btn.configure(state="normal")
+        subprocess.run(["open", folder])
+
+    def _finish_error(self, msg):
+        self._stop_progress()
+        self.progress_bar.pack_forget()
+        self._set_status("")
+        self._set_error(msg)
+        self.download_btn.configure(state="normal")
 
 
 # ── Entry Point ───────────────────────────────────────────────────────────────
 
 def main():
-    print("\n=== nico_u_tube_clips ===")
-    print("Clip any YouTube video to an MP4\n")
-
-    # Bail early if ffmpeg isn't installed — no point continuing without it
     check_ffmpeg_installed()
-
-    # ── 1. YouTube URL ────────────────────────────────────────────────────────
-    url = input("YouTube URL: ").strip()
-    if not url:
-        print("❌  No URL entered.")
-        sys.exit(1)
-    if "youtube.com" not in url and "youtu.be" not in url:
-        print("❌  That doesn't look like a YouTube URL.")
-        sys.exit(1)
-
-    # ── 2. Start time ─────────────────────────────────────────────────────────
-    raw_start = input("Start time (e.g. 1.23.45 for 1h 23m 45s): ").strip()
-    try:
-        start_time = parse_time(raw_start)
-    except ValueError as e:
-        print(f"❌  Invalid start time — {e}")
-        sys.exit(1)
-
-    # ── 3. End time ───────────────────────────────────────────────────────────
-    raw_end = input("End time   (e.g. 1.25.00 for 1h 25m 00s): ").strip()
-    try:
-        end_time = parse_time(raw_end)
-    except ValueError as e:
-        print(f"❌  Invalid end time — {e}")
-        sys.exit(1)
-
-    # Confirm end comes after start
-    if hms_to_seconds(end_time) <= hms_to_seconds(start_time):
-        print(f"❌  End time ({end_time}) must be after start time ({start_time}).")
-        sys.exit(1)
-
-    # ── 4. File name label ────────────────────────────────────────────────────
-    label = input("File name label (e.g. goalhorn): ").strip()
-    if not label:
-        print("❌  No label entered.")
-        sys.exit(1)
-
-    # Replace anything that isn't a letter, number, dash, or underscore
-    safe_label = "".join(c if c.isalnum() or c in "-_" else "_" for c in label)
-
-    # Final filename: label_MM-DD.mp4  (e.g. goalhorn_02-25.mp4)
-    date_str = datetime.now().strftime("%m-%d")
-    output_filename = f"{safe_label}_{date_str}.mp4"
-
-    # Create Output/ folder in the current working directory if needed
-    output_dir = Path.cwd() / "Output"
-    output_dir.mkdir(exist_ok=True)
-    output_path = str(output_dir / output_filename)
-
-    print(f"\n  Clip range : {start_time} → {end_time}")
-    print(f"  Output     : {output_path}\n")
-
-    # ── 5. Download ───────────────────────────────────────────────────────────
-    # Download to a temp directory so partial/failed downloads clean themselves up
-    print("Step 1/2 — Downloading with yt-dlp...")
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_base = os.path.join(tmpdir, "source_video")
-
-        try:
-            downloaded_file = download_video(url, tmp_base)
-        except yt_dlp.utils.DownloadError as e:
-            print(f"\n❌  Download failed: {e}")
-            sys.exit(1)
-        except FileNotFoundError as e:
-            print(f"\n❌  {e}")
-            sys.exit(1)
-        except Exception as e:
-            print(f"\n❌  Unexpected download error: {e}")
-            sys.exit(1)
-
-        # ── 6. Trim ───────────────────────────────────────────────────────────
-        print("\nStep 2/2 — Trimming clip with ffmpeg...")
-
-        try:
-            trim_clip(downloaded_file, output_path, start_time, end_time)
-        except ffmpeg.Error as e:
-            # ffmpeg writes error details to stderr — decode and show them
-            stderr = e.stderr.decode(errors="replace") if e.stderr else str(e)
-            print(f"\n❌  ffmpeg error:\n{stderr}")
-            sys.exit(1)
-        except Exception as e:
-            print(f"\n❌  Unexpected trim error: {e}")
-            sys.exit(1)
-
-    print(f"\n✅  Done! Saved to: {output_path}\n")
+    ctk.set_appearance_mode("dark")
+    root = ctk.CTk()
+    root.title("clip.")
+    root.geometry("420x500")
+    root.resizable(False, False)
+    ClipperApp(root)
+    root.mainloop()
 
 
 if __name__ == "__main__":
